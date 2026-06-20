@@ -1,0 +1,201 @@
+Sub SendToVDR()
+    Dim mail As MailItem
+    Dim att As Attachment
+    Dim tempPath As String
+    Dim url As String
+    Dim apiKey As String
+    Dim successCount As Integer
+    Dim failCount As Integer
+    Dim skippedCount As Integer
+    Dim resultMsg As String
+
+    url = "https://overdue-moustache-mobile.ngrok-free.dev/outlook/api/receive-attachment/"
+    apiKey = "vdr-secret-key"
+    successCount = 0
+    failCount = 0
+    skippedCount = 0
+    resultMsg = ""
+
+    Set mail = ActiveExplorer.Selection(1)
+
+    If mail.Attachments.Count = 0 Then
+        MsgBox "No attachments found!", vbExclamation
+        Exit Sub
+    End If
+
+    ' Define allowed document formats only
+    Dim allowedExt As String
+    allowedExt = "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,csv,zip,rar,mp4,mp3"
+
+    For Each att In mail.Attachments
+
+        ' Skip hidden Outlook inline images (type 6)
+        If att.Type = 6 Then GoTo SkipFile
+
+        ' Get file extension
+        Dim ext As String
+        Dim nameParts() As String
+        nameParts = Split(att.FileName, ".")
+        ext = LCase(nameParts(UBound(nameParts)))
+
+        ' Skip if extension not in allowed list
+        If InStr("," & allowedExt & ",", "," & ext & ",") = 0 Then
+            skippedCount = skippedCount + 1
+            GoTo SkipFile
+        End If
+
+        tempPath = Environ("TEMP") & "\" & att.FileName
+        att.SaveAsFile tempPath
+
+        ' Skip if over 50MB
+        Dim fileSize As Long
+        fileSize = FileLen(tempPath)
+        If fileSize > 52428800 Then
+            failCount = failCount + 1
+            resultMsg = resultMsg & Chr(10) & "  x " & att.FileName & " (too large, max 50MB)"
+            Kill tempPath
+            GoTo SkipFile
+        End If
+
+        ' Read file bytes
+        Dim fileNum As Integer
+        Dim fileBytes() As Byte
+        fileNum = FreeFile
+        Open tempPath For Binary Access Read As #fileNum
+        ReDim fileBytes(LOF(fileNum) - 1)
+        Get #fileNum, , fileBytes
+        Close #fileNum
+
+        ' Convert to base64
+        Dim b64 As String
+        b64 = ConvertToBase64(fileBytes)
+        b64 = Replace(b64, Chr(13), "")
+        b64 = Replace(b64, Chr(10), "")
+
+        ' Clean filename
+        Dim safeName As String
+        safeName = att.FileName
+        safeName = Replace(safeName, "\", "")
+        safeName = Replace(safeName, """", "")
+        safeName = Replace(safeName, Chr(13), "")
+        safeName = Replace(safeName, Chr(10), "")
+
+        ' Build JSON
+        Dim jsonBody As String
+        jsonBody = "{" & _
+            """name"":""" & safeName & """," & _
+            """content"":""" & b64 & """," & _
+            """format"":""base64""," & _
+            """source"":""outlook""" & _
+            "}"
+
+        ' Send to Django
+        Dim http As Object
+        Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+        http.setTimeouts 60000, 60000, 300000, 300000
+        http.Open "POST", url, False
+        http.setRequestHeader "Content-Type", "application/json"
+        http.setRequestHeader "X-API-Key", apiKey
+        http.setRequestHeader "ngrok-skip-browser-warning", "true"
+        http.Send jsonBody
+
+        If http.Status = 201 Then
+            successCount = successCount + 1
+            resultMsg = resultMsg & Chr(10) & "  + " & att.FileName
+        Else
+            failCount = failCount + 1
+            resultMsg = resultMsg & Chr(10) & "  x " & att.FileName & " (" & http.Status & ")"
+        End If
+
+        Kill tempPath
+SkipFile:
+    Next att
+
+    ' === Save email body as .txt file ===
+    Dim bodyPath As String
+    Dim bodyFileName As String
+    Dim bodyFileNum As Integer
+    Dim bodyBytes() As Byte
+    Dim bodyB64 As String
+    Dim bodyJson As String
+    Dim bodyHttp As Object
+
+    bodyFileName = "EmailBody_" & Format(Now, "YYYYMMDD_HHMMSS") & ".txt"
+    bodyPath = Environ("TEMP") & "\" & bodyFileName
+
+    ' Write email subject + body to temp file
+    Dim bodyFileNum2 As Integer
+    bodyFileNum2 = FreeFile
+    Open bodyPath For Output As #bodyFileNum2
+    Print #bodyFileNum2, "From: " & mail.SenderName & " <" & mail.SenderEmailAddress & ">"
+    Print #bodyFileNum2, "Subject: " & mail.Subject
+    Print #bodyFileNum2, "Date: " & mail.ReceivedTime
+    Print #bodyFileNum2, ""
+    Print #bodyFileNum2, mail.Body
+    Close #bodyFileNum2
+
+    ' Read it back as bytes
+    Dim bodyFileNum3 As Integer
+    bodyFileNum3 = FreeFile
+    Open bodyPath For Binary Access Read As #bodyFileNum3
+    ReDim bodyBytes(LOF(bodyFileNum3) - 1)
+    Get #bodyFileNum3, , bodyBytes
+    Close #bodyFileNum3
+
+    ' Convert to base64
+    bodyB64 = ConvertToBase64(bodyBytes)
+    bodyB64 = Replace(bodyB64, Chr(13), "")
+    bodyB64 = Replace(bodyB64, Chr(10), "")
+
+    ' Build JSON
+    bodyJson = "{" & _
+        """name"":""" & bodyFileName & """," & _
+        """content"":""" & bodyB64 & """," & _
+        """format"":""base64""," & _
+        """source"":""outlook""" & _
+        "}"
+
+    ' Send to Django
+    Set bodyHttp = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    bodyHttp.setTimeouts 60000, 60000, 300000, 300000
+    bodyHttp.Open "POST", url, False
+    bodyHttp.setRequestHeader "Content-Type", "application/json"
+    bodyHttp.setRequestHeader "X-API-Key", apiKey
+    bodyHttp.setRequestHeader "ngrok-skip-browser-warning", "true"
+    bodyHttp.Send bodyJson
+
+    If bodyHttp.Status = 201 Then
+        successCount = successCount + 1
+        resultMsg = resultMsg & Chr(10) & "  + " & bodyFileName
+    Else
+        failCount = failCount + 1
+        resultMsg = resultMsg & Chr(10) & "  x " & bodyFileName & " (" & bodyHttp.Status & ")"
+    End If
+
+    Kill bodyPath
+    ' === End email body save ===
+
+    ' Single popup summary
+    Dim finalMsg As String
+    If successCount = 0 And failCount = 0 Then
+        MsgBox "No supported documents found in this email." & Chr(13) & Chr(13) & _
+               "Supported: PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT, CSV, ZIP", _
+               vbInformation, "VDR Upload"
+    Else
+        finalMsg = "VDR Upload Complete!" & Chr(13) & Chr(13)
+        If successCount > 0 Then finalMsg = finalMsg & "Uploaded:" & resultMsg & Chr(13) & Chr(13)
+        finalMsg = finalMsg & successCount & " uploaded, " & failCount & " failed."
+        MsgBox finalMsg, vbInformation, "VDR Upload Summary"
+    End If
+End Sub
+
+Function ConvertToBase64(bytes() As Byte) As String
+    Dim xml As Object
+    Set xml = CreateObject("MSXML2.DOMDocument")
+    Dim node As Object
+    Set node = xml.createElement("b64")
+    node.DataType = "bin.base64"
+    node.nodeTypedValue = bytes
+    ConvertToBase64 = Replace(Replace(node.Text, Chr(10), ""), Chr(13), "")
+End Function
+
